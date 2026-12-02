@@ -14,5 +14,8 @@ COPY src ./src
 # Build the project
 RUN npm run build
 
+# The server needs no writable application files or privileged ports.
+USER node
+
 # Expose stdio via CMD
 CMD ["node", "dist/index.js"]
