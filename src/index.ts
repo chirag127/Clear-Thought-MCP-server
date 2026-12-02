@@ -22,16 +22,10 @@ import { StructuredArgumentationServer } from "./tools/structuredArgumentationSe
 import { VisualReasoningServer } from "./tools/visualReasoningServer.js";
 import { StochasticThinkingServer } from "./tools/stochasticThinkingServer.js";
 
-// ---------------------------------------------------------------------------
-// Tool-input bounds.
-//
-// The SDK's element counter counts array elements, object keys and the root
-// arguments object, so the largest schema-legal call (1,000 steps plus
-// mentalModelSchema's 5 top-level keys = 1,005 counted elements) must sit below
-// the ceiling: 1,000 + 5 + 1 = 1,006.
-// ---------------------------------------------------------------------------
+// The SDK counts object members and array items recursively, not the root.
+// This aggregate budget applies to every tool, including nested visual elements.
 const MAX_TOOL_INPUT_ARRAY_ITEMS = 1000;
-const MAX_TOOL_INPUT_ELEMENTS = 1006;
+export const MAX_TOOL_INPUT_ELEMENTS = 10_000;
 
 // This server parses the request body itself and hands the transport a
 // pre-parsed body, so the transport's own 4 MiB maxRequestBodySize reader never
@@ -673,8 +667,34 @@ async function runStdioServer() {
     console.error("Clear Thought MCP Server running on stdio");
 }
 
-async function runHttpServer() {
-    const port = Number(process.env.HTTP_PORT) || 3779;
+// Bound the parsed HTTP envelope before the SDK performs recursive validation.
+const MAX_HTTP_INPUT_ELEMENTS = 20_000;
+const MAX_HTTP_INPUT_DEPTH = 64;
+
+function exceedsInputBounds(value: unknown, maxElements: number): boolean {
+    const stack = [{ value, depth: 0 }];
+    let count = 0;
+    while (stack.length) {
+        const { value: node, depth } = stack.pop()!;
+        if (node === null || typeof node !== "object") continue;
+        if (depth > MAX_HTTP_INPUT_DEPTH) return true;
+        for (const key in node) {
+            if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
+            if (++count > maxElements) return true;
+            const child = (node as Record<string, unknown>)[key];
+            if (child !== null && typeof child === "object") {
+                stack.push({ value: child, depth: depth + 1 });
+            }
+        }
+    }
+    return false;
+}
+
+export function createHttpServer({ maxRequestBodyBytes = MAX_REQUEST_BODY_BYTES } = {}) {
+    if (!Number.isSafeInteger(maxRequestBodyBytes) || maxRequestBodyBytes < 1 ||
+        maxRequestBodyBytes > MAX_REQUEST_BODY_BYTES) {
+        throw new RangeError(`Body limit must be between 1 and ${MAX_REQUEST_BODY_BYTES} bytes`);
+    }
 
     // Session-keyed transports (MCP 2.0 Streamable HTTP, stateful sessions).
     const transports = new Map<string, StreamableHTTPServerTransport>();
@@ -696,42 +716,57 @@ async function runHttpServer() {
 
     const readBody = (req: IncomingMessage): Promise<unknown> =>
         new Promise((resolve, reject) => {
-            const declared = Number(req.headers["content-length"]);
-            if (Number.isFinite(declared) && declared > MAX_REQUEST_BODY_BYTES) {
-                resolve(BODY_TOO_LARGE);
-                return;
-            }
             const chunks: Buffer[] = [];
             let received = 0;
-            let tooLarge = false;
-            req.on("data", (c: Buffer) => {
-                if (tooLarge) {
+            const cleanup = () => {
+                chunks.length = 0;
+                req.off("data", onData);
+                req.off("end", onEnd);
+                req.off("aborted", onAborted);
+                req.off("error", onError);
+            };
+            const onError = (error: Error) => {
+                cleanup();
+                reject(error);
+            };
+            const onAborted = () => {
+                // Node emits an error after aborted; keep its listener until then.
+                chunks.length = 0;
+                req.off("data", onData);
+                req.off("end", onEnd);
+                reject(new Error("Request aborted"));
+            };
+            const overflow = () => {
+                req.pause();
+                cleanup();
+                resolve(BODY_TOO_LARGE);
+            };
+            const onData = (chunk: Buffer) => {
+                received += chunk.length;
+                if (received > maxRequestBodyBytes) {
+                    overflow();
                     return;
                 }
-                received += c.length;
-                if (received > MAX_REQUEST_BODY_BYTES) {
-                    tooLarge = true;
-                    resolve(BODY_TOO_LARGE);
-                    return;
-                }
-                chunks.push(c);
-            });
-            req.on("end", () => {
-                if (tooLarge) {
-                    return;
-                }
+                chunks.push(chunk);
+            };
+            const onEnd = () => {
                 const raw = Buffer.concat(chunks).toString("utf8");
-                if (!raw) {
-                    resolve(undefined);
-                    return;
-                }
+                cleanup();
                 try {
-                    resolve(JSON.parse(raw));
-                } catch (err) {
-                    reject(err);
+                    resolve(raw ? JSON.parse(raw) : undefined);
+                } catch (error) {
+                    reject(error);
                 }
-            });
-            req.on("error", reject);
+            };
+            const declared = Number(req.headers["content-length"]);
+            if (Number.isFinite(declared) && declared > maxRequestBodyBytes) {
+                overflow();
+                return;
+            }
+            req.on("data", onData);
+            req.once("end", onEnd);
+            req.once("aborted", onAborted);
+            req.once("error", onError);
         });
 
     const sendJsonError = (
@@ -740,6 +775,13 @@ async function runHttpServer() {
         code: number,
         message: string
     ) => {
+        if (status === 413) {
+            // Do not keep an unread upload alive after sending the rejection.
+            res.shouldKeepAlive = false;
+            res.setHeader("Connection", "close");
+            const socket = res.socket;
+            res.once("finish", () => socket?.destroy());
+        }
         res.writeHead(status, { "Content-Type": "application/json" });
         res.end(
             JSON.stringify({
@@ -748,6 +790,25 @@ async function runHttpServer() {
                 id: null,
             })
         );
+    };
+
+    const rejectOversizedInput = (body: unknown, res: ServerResponse): boolean => {
+        if (exceedsInputBounds(body, MAX_HTTP_INPUT_ELEMENTS)) {
+            sendJsonError(res, 413, -32602,
+                `HTTP input exceeds ${MAX_HTTP_INPUT_ELEMENTS} members/items or ${MAX_HTTP_INPUT_DEPTH} levels of nesting`);
+            return true;
+        }
+        const messages = Array.isArray(body) ? body : [body];
+        for (const message of messages) {
+            if (message !== null && typeof message === "object" &&
+                message.method === "tools/call" &&
+                exceedsInputBounds(message.params?.arguments, MAX_TOOL_INPUT_ELEMENTS)) {
+                sendJsonError(res, 413, -32602,
+                    `Tool input exceeds ${MAX_TOOL_INPUT_ELEMENTS} members/items or ${MAX_HTTP_INPUT_DEPTH} levels of nesting`);
+                return true;
+            }
+        }
+        return false;
     };
 
     const httpServer = createServer(async (req, res) => {
@@ -778,10 +839,11 @@ async function runHttpServer() {
                         res,
                         413,
                         -32000,
-                        `Payload Too Large: Request body must not exceed ${MAX_REQUEST_BODY_BYTES} bytes`
+                        `Payload Too Large: Request body must not exceed ${maxRequestBodyBytes} bytes`
                     );
                     return;
                 }
+                if (rejectOversizedInput(body, res)) return;
                 await transport.handleRequest(req, res, body);
                 return;
             }
@@ -794,10 +856,11 @@ async function runHttpServer() {
                         res,
                         413,
                         -32000,
-                        `Payload Too Large: Request body must not exceed ${MAX_REQUEST_BODY_BYTES} bytes`
+                        `Payload Too Large: Request body must not exceed ${maxRequestBodyBytes} bytes`
                     );
                     return;
                 }
+                if (rejectOversizedInput(body, res)) return;
                 if (!sessionId && isInitializeRequest(body)) {
                     const transport = new StreamableHTTPServerTransport({
                         sessionIdGenerator: () => randomUUID(),
@@ -828,6 +891,11 @@ async function runHttpServer() {
             // GET / DELETE without a known session.
             sendJsonError(res, 400, -32000, "Bad Request: No valid session ID provided");
         } catch (err) {
+            if (req.aborted || res.destroyed) return;
+            if (!res.headersSent && err instanceof SyntaxError) {
+                sendJsonError(res, 400, -32700, "Parse error: Invalid JSON");
+                return;
+            }
             console.error("HTTP request error:", err);
             if (!res.headersSent) {
                 sendJsonError(res, 500, -32603, "Internal server error");
@@ -835,7 +903,12 @@ async function runHttpServer() {
         }
     });
 
-    httpServer.listen(port, () => {
+    return httpServer;
+}
+
+async function runHttpServer() {
+    const port = Number(process.env.HTTP_PORT) || 3779;
+    createHttpServer().listen(port, () => {
         console.error(
             `Clear Thought MCP Server running on Streamable HTTP at http://localhost:${port}/mcp`
         );
