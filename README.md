@@ -6,7 +6,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/chirag127/Clear-Thought-MCP-server?style=flat)](https://github.com/chirag127/Clear-Thought-MCP-server/stargazers)
 [![Last commit](https://img.shields.io/github/last-commit/chirag127/Clear-Thought-MCP-server)](https://github.com/chirag127/Clear-Thought-MCP-server/commits)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E=18-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-24_LTS-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![CI](https://github.com/chirag127/Clear-Thought-MCP-server/actions/workflows/ci.yml/badge.svg)](https://github.com/chirag127/Clear-Thought-MCP-server/actions/workflows/ci.yml)
 [![smithery](https://smithery.ai/badge/@chirag127/clear-thought-mcp-server)](https://smithery.ai/server/@chirag127/clear-thought-mcp-server)
 
@@ -75,8 +75,8 @@ flowchart LR
 
 ## Tech stack
 
-- **TypeScript** + **Node.js** (ESM, `>=18`)
-- [`@modelcontextprotocol/sdk`](https://github.com/modelcontextprotocol/typescript-sdk) `^1.29`
+- **TypeScript** + **Node.js** (ESM, Node 24 LTS recommended; supported versions: `^24.0.0 || >=26.0.0`). CI and the container use Node 24.
+- [`@modelcontextprotocol/sdk`](https://github.com/modelcontextprotocol/typescript-sdk) `^1.32.2`
 - [`zod`](https://zod.dev) for input validation, `chalk` for formatting
 - `vitest` for tests, `tsc` build
 
@@ -141,7 +141,7 @@ Local (stdio via npx):
 ```bash
 npm install
 npm run build
-HTTP_PORT=3779 npm start   # serves Streamable HTTP at http://localhost:3779/mcp
+HTTP_TRANSPORT=1 HTTP_PORT=3779 npm start   # serves Streamable HTTP at http://localhost:3779/mcp
 ```
 
 ### Register it
@@ -155,7 +155,16 @@ No configuration is required. Optional environment variables:
 
 | Variable | Purpose |
 | --- | --- |
+| `HTTP_TRANSPORT` | Set to `1` to enable HTTP; otherwise the server uses stdio |
 | `HTTP_PORT` | Port for the Streamable HTTP transport (default `3779`) |
+
+### Input limits
+
+- Each tool call permits up to 10,000 object members and array items, counted recursively across its arguments before unknown keys are stripped. The root object itself is not counted. This aggregate budget applies to every tool; it is not a per-array limit.
+- `mentalmodel.steps` additionally permits at most 1,000 strings, advertised in its input schema.
+- HTTP request bodies are limited to 4 MiB. Parsed HTTP envelopes permit at most 20,000 members/items and object/array depth 64 (the root is depth 0). These checks run before SDK validation, including for initialization and batch members; checking batches does not imply protocol support for batching.
+- HTTP limit violations return 413 and close the upload connection after sending the response. Malformed JSON returns HTTP 400 with JSON-RPC parse error `-32700`.
+- `createHttpServer({ maxRequestBodyBytes })` creates an unbound server and optionally lowers the body limit to a positive integer; it cannot raise the 4 MiB ceiling. Callers choose the listening address. The CLI's HTTP listener is not restricted to loopback; deploy behind appropriate network access controls.
 
 ## Part of the oriz family
 
